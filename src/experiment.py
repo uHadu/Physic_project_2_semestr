@@ -26,9 +26,6 @@ from presets import AMMETER, SOURCE, VOLTMETER
 RESULTS_DIR = os.path.join(ROOT, "results")
 
 
-# ---------------------------------------------------------------------------
-# Результат серии
-# ---------------------------------------------------------------------------
 
 @dataclass
 class Series:
@@ -39,6 +36,7 @@ class Series:
     U_true, I_true — истинные U и I на приборах из решения ядра, без шума и округления
                (нужны, чтобы отделить ошибку метода от случайной);
     burned   — перегорела ли лампа к этой точке;
+    overheated — превышена ли допустимая мощность хотя бы одного резистора;
     warnings — предупреждения ядра (sol.warnings) и замечания по ходу серии;
     last_reports — отчёт ядра по всем элементам в последней точке.
     """
@@ -52,6 +50,7 @@ class Series:
     burned: np.ndarray
     warnings: list[str] = field(default_factory=list)
     last_reports: dict = field(default_factory=dict)
+    overheated: np.ndarray | None = None
 
     def __iter__(self):
         yield self.U
@@ -62,8 +61,11 @@ class Series:
 
     @property
     def valid(self) -> np.ndarray:
-        """Точки, пригодные для обработки: нет перегрузки и лампа цела."""
-        return np.isfinite(self.U) & np.isfinite(self.I) & ~self.burned
+        """Точки без перегрузки приборов, перегорания и превышения мощности."""
+        valid = np.isfinite(self.U) & np.isfinite(self.I) & ~self.burned
+        if self.overheated is not None:
+            valid &= ~self.overheated
+        return valid
 
     def readings(self, i: int = -1) -> dict:
         """Показания i-й точки в формате circuit_view.draw_circuit(readings=...)."""
@@ -84,9 +86,6 @@ def readings_from_reports(reports: dict, ammeter: str = AMMETER,
     return {"U_meas": reports[voltmeter]["reading"], "I_meas": reports[ammeter]["reading"]}
 
 
-# ---------------------------------------------------------------------------
-# Серия измерений
-# ---------------------------------------------------------------------------
 
 def run_series(circuit: Circuit, emf_values, seed: int | None = None, noise: bool = True,
                auto_burn: bool = True, source: str = SOURCE, ammeter: str = AMMETER,
@@ -107,7 +106,11 @@ def run_series(circuit: Circuit, emf_values, seed: int | None = None, noise: boo
     lamps = [el for el in circuit.elements.values() if isinstance(el, Lamp)]
     resistors = [el for el in circuit.elements.values() if isinstance(el, Resistor)]
 
+    if emf_values.ndim != 1 or not np.all(np.isfinite(emf_values)):
+        raise ValueError("ЭДС должна быть одномерным массивом конечных значений")
     n = len(emf_values)
+    if n == 0:
+        raise ValueError("Серия измерений пуста")
     U, I, dU, dI, U_true, I_true = (np.full(n, np.nan) for _ in range(6))
     burned = np.zeros(n, dtype=bool)
     warnings: list[str] = []
@@ -116,7 +119,8 @@ def run_series(circuit: Circuit, emf_values, seed: int | None = None, noise: boo
         if msg not in warnings:
             warnings.append(msg)
 
-    overheated: set[str] = set()
+    overheated = np.zeros(n, dtype=bool)
+    warned_resistors: set[str] = set()
     x0 = None
     reports: dict = {}
     for i, emf in enumerate(emf_values):
@@ -141,13 +145,17 @@ def run_series(circuit: Circuit, emf_values, seed: int | None = None, noise: boo
             warn(f"Лампа перегорела при ℰ = {comma_g(emf)} В (P > burn_factor·P_nom) — "
                  "дальше ток через неё не идёт, эти точки не обрабатываются")
         for r in resistors:
-            if r.name not in overheated and reports[r.name].get("overheated"):
-                overheated.add(r.name)
+            if not reports[r.name].get("overheated"):
+                continue
+            overheated[i] = True
+            if r.name not in warned_resistors:
+                warned_resistors.add(r.name)
                 warn((f"{r.name}: мощность {abs(reports[r.name]['P']):.3g} Вт больше допустимой "
                       f"P_max = {r.P_max:g} Вт уже при ℰ = {emf:g} В").replace(".", ",")
-                     + " — реальный резистор нагреется (в модели ядра R от температуры не зависит)")
+                     + " — точки с превышением мощности не обрабатываются")
 
-    return Series(emf_values, U, I, dU, dI, U_true, I_true, burned, warnings, reports)
+    return Series(emf_values, U, I, dU, dI, U_true, I_true, burned,
+                  warnings, reports, overheated=overheated)
 
 
 def measure_once(circuit: Circuit, emf: float, seed: int | None = None,
@@ -159,14 +167,13 @@ def measure_once(circuit: Circuit, emf: float, seed: int | None = None,
 
 def emf_grid(emf_max: float = 10.0, n: int = 10) -> np.ndarray:
     """ЭДС от ℰ_max/n до ℰ_max с равным шагом (при ℰ_max = 10 В, n = 10 — 1, 2, …, 10 В)."""
-    if n < 2:
-        raise ValueError("Нужно хотя бы 2 точки")
+    if isinstance(n, bool) or not isinstance(n, (int, np.integer)) or n < 2:
+        raise ValueError("Нужно целое число точек, не меньше 2")
+    if not math.isfinite(emf_max) or emf_max <= 0:
+        raise ValueError("Максимальная ЭДС должна быть конечной и положительной")
     return np.linspace(emf_max / n, emf_max, n)
 
 
-# ---------------------------------------------------------------------------
-# Вычислительный эксперимент (скрипт)
-# ---------------------------------------------------------------------------
 
 def run_experiment(R_values=(1.0, 100.0, 1e4, 1e5), schemes=("A", "B"), emf_max: float = 10.0,
                    n: int = 10, R_A: float = 0.5, R_V: float = 1e6, accuracy_class: float = 0.5,
@@ -182,24 +189,37 @@ def run_experiment(R_values=(1.0, 100.0, 1e4, 1e5), schemes=("A", "B"), emf_max:
     for j, R in enumerate(R_values):
         for scheme in schemes:
             params = dict(R=R, R_A=R_A, R_V=R_V, accuracy_class=accuracy_class)
+            circuit = presets.build(scheme, **params)
             emfs = emf_grid(emf_max, n)
-            # каждый эксперимент — новая цепь (лампы и ЭДС не тянутся из прошлого)
-            series = run_series(presets.build(scheme, **params), emfs,
-                                seed=seed + 100 * j + ord(scheme))
-            fit = analyze(series.U[series.valid], series.I[series.valid], R_set=R)
-            # те же точки по истинным U, I приборов: чистая ошибка метода
-            exact = analyze(series.U_true, series.I_true, R_set=R)
+            # Для пассивных схем А и Б |U_R| не превышает ЭДС.
+            limit = min((math.sqrt(el.P_max * el.R)
+                         for el in circuit.elements.values()
+                         if isinstance(el, Resistor) and el.P_max is not None),
+                        default=math.inf)
+            if emf_max > limit:
+                emfs = emf_grid(limit, n)
+            series = run_series(circuit, emfs, seed=seed + 100 * j + ord(scheme))
+            if emf_max > limit:
+                series.warnings.insert(0, f"ЭДС ограничена до {comma_g(limit)} В по допустимой мощности")
+            valid = series.valid
+            if valid.sum() < 2:
+                raise ValueError(f"Схема {scheme}, R = {R:g} Ом: меньше двух пригодных точек")
+            fit = analyze(series.U[valid], series.I[valid], R_set=R)
+            exact = analyze(series.U_true[valid], series.I_true[valid], R_set=R)
             rows.append(dict(R_set=R, scheme=scheme, series=series, fit=fit, exact=exact))
     return rows
 
 
 def method_error_curve(R_grid, scheme: str, R_A: float = 0.5, R_V: float = 1e6,
                        emf: float = 10.0) -> np.ndarray:
-    """δ метода (%) для каждого R: одна точка без шума, R_изм = U/I по истинным величинам ядра."""
+    """Теоретическая δ метода по истинным U, I, без ограничений измерительной шкалы и мощности."""
     import presets
     out = []
     for R in R_grid:
         s = run_series(presets.build(scheme, R=R, R_A=R_A, R_V=R_V), [emf], noise=False)
+        if not np.isfinite(s.I_true[0]) or s.I_true[0] == 0:
+            out.append(math.nan)
+            continue
         R_meas = s.U_true[0] / s.I_true[0]
         out.append(abs(R_meas - R) / R * 100.0)
     return np.array(out)
@@ -254,8 +274,6 @@ def main(argv=None) -> None:
     print("сохранено:", p)
 
     # ошибка метода δ(R)
-    # до 300 кОм: выше в схеме Б начинает сказываться утечка G_MIN = 1e-12 См
-    # из каждого узла на землю в ядре (добавка −R·G_MIN к δ), см. docs/notes_for_partner.md
     R_grid = np.logspace(-1, math.log10(3e5), 61)
     curves = {s: method_error_curve(R_grid, s, args.R_A, args.R_V) for s in ("A", "B")}
     fig = plots.plot_delta_vs_R(R_grid, curves, R_A=args.R_A, R_V=args.R_V, rows=rows)

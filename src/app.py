@@ -115,11 +115,23 @@ if run:
         label = conn if key in ("A", "B") else \
             f"{preset.title.split(' (')[0]}, вольтметр как в {plots.SCHEME_RU[conn]}"
         last = dict(key=key, scheme=label, conn=conn, R_set=R_nominal, params=dict(params),
-                    emf_max=emf_max, series=series, fit=fit, exact=exact)
+                    emf_max=emf_max, n=n, seed=seed, noise=noise,
+                    series=series, fit=fit, exact=exact)
         st.session_state.last = last
         st.session_state.rows.append(last)
 
 last = st.session_state.get("last")
+
+if last is not None and (
+    last["key"] != key
+    or last["params"] != params
+    or last["emf_max"] != emf_max
+    or last.get("n") != n
+    or last.get("seed") != seed
+    or last.get("noise") != noise
+):
+    st.warning("Параметры изменены. Показаны схема и результаты предыдущего эксперимента. "
+               "Нажмите «Провести эксперимент», чтобы обновить их.")
 
 # ---------------------------------------------------------------------------
 # Схема и график
@@ -158,8 +170,6 @@ with col_scheme:
         show_formula=show_readings and nominal is not None and readings is not None)
     st.pyplot(fig)
     plt.close(fig)
-    if last is not None and last["key"] != key:
-        st.caption("Показана схема последнего эксперимента. Нажмите «Провести эксперимент» для новой.")
 
 with col_plot:
     st.subheader("Вольт-амперная характеристика I(U)")

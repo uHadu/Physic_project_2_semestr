@@ -1,12 +1,3 @@
-"""
-components.py — шаблоны элементов цепи.
-
-Каждый элемент знает:
-  * свои выводы (terminals) и параметры (params) — по ним интерфейс может
-    сам построить форму ввода;
-  * как «вписать» себя в систему уравнений узлового метода (stamp);
-  * что про себя сообщить после расчёта (report): U, I, P и специфичное.
-"""
 from __future__ import annotations
 
 import ast
@@ -23,9 +14,6 @@ class ElementError(ValueError):
     """Неверные параметры элемента."""
 
 
-# ---------------------------------------------------------------------------
-# Описание параметров (для интерфейса и проверки)
-# ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
 class ParamSpec:
@@ -35,7 +23,9 @@ class ParamSpec:
     default: Any = None
     minimum: float | None = None       # нижняя граница (включительно)
     positive: bool = False             # строго > 0
-    kind: str = "float"                # float | bool | list | str
+    kind: str = "float"                # float | bool | list | str | table
+    allow_none: bool = False
+    allow_inf: bool = False
 
 
 def _to_bool(v: Any) -> bool:
@@ -51,9 +41,6 @@ def _to_bool(v: Any) -> bool:
     raise ElementError(f"Не понимаю логическое значение «{v}»")
 
 
-# ---------------------------------------------------------------------------
-# Базовый класс
-# ---------------------------------------------------------------------------
 
 class Element:
     kind: ClassVar[str] = ""
@@ -95,19 +82,23 @@ class Element:
 
     def _check(self, p: ParamSpec, v: Any) -> Any:
         if v is None:
-            return None
+            if p.allow_none:
+                return None
+            raise ElementError(f"{self.name}.{p.key}: параметр обязателен")
         if p.kind == "bool":
             return _to_bool(v)
         if p.kind == "list":
             vals = tuple(sorted(float(x) for x in v))
-            if not vals or vals[0] <= 0:
+            if not vals or any(not math.isfinite(x) or x <= 0 for x in vals):
                 raise ElementError(f"{self.name}.{p.key}: нужен список положительных чисел")
             return vals
         if p.kind == "str":
             return str(v)
         v = float(v)
-        if math.isnan(v):
-            raise ElementError(f"{self.name}.{p.key}: NaN недопустим")
+        if math.isnan(v) or (math.isinf(v) and not p.allow_inf):
+            raise ElementError(f"{self.name}.{p.key}: требуется конечное число")
+        if p.key == "counts" and not v.is_integer():
+            raise ElementError(f"{self.name}.{p.key}: требуется целое число")
         if p.positive and not v > 0:
             raise ElementError(f"{self.name}.{p.key} = {v}: должно быть > 0")
         if p.minimum is not None and v < p.minimum:
@@ -121,7 +112,6 @@ class Element:
                 return
         raise ElementError(f"{self.name}: нет параметра «{key}»")
 
-    # --- для решателя ------------------------------------------------------
     def reset(self, sys) -> None:
         """Сброс внутреннего состояния перед новым расчётом (нужно нелинейным)."""
 
@@ -137,7 +127,6 @@ class Element:
         I = self.current(sol)
         return {"U": U, "I": I, "P": U * I}
 
-    # --- сериализация ------------------------------------------------------
     def to_spec(self) -> dict:
         d = {"type": self.kind, "name": self.name, "nodes": list(self.nodes)}
         for p in self.params:
@@ -160,16 +149,13 @@ class Element:
         return f"{type(self).__name__}({self.name!r}, {self.nodes})"
 
 
-# ---------------------------------------------------------------------------
-# Пассивные элементы
-# ---------------------------------------------------------------------------
 
 class Resistor(Element):
     kind = "resistor"
     title = "Резистор"
     params = (
         ParamSpec("R", "Сопротивление", "Ом", 1000.0, positive=True),
-        ParamSpec("P_max", "Допустимая мощность", "Вт", 0.25, positive=True),
+        ParamSpec("P_max", "Допустимая мощность", "Вт", 0.25, positive=True, allow_none=True),
     )
 
     def stamp(self, sys):
@@ -291,9 +277,6 @@ class Lamp(Element):
         return r
 
 
-# ---------------------------------------------------------------------------
-# Источник
-# ---------------------------------------------------------------------------
 
 class VoltageSource(Element):
     """Источник ЭДС с внутренним сопротивлением. Выводы: «+», «−»."""
@@ -324,9 +307,6 @@ class VoltageSource(Element):
         return {"U": U, "I": I, "P": U * I, "P_internal": I * I * self.r}
 
 
-# ---------------------------------------------------------------------------
-# Пользовательский элемент: свои параметры + ВАХ формулой или таблицей
-# ---------------------------------------------------------------------------
 
 _ALLOWED_FUNCS = {
     "sqrt": math.sqrt, "exp": math.exp, "log": math.log, "ln": math.log, "log10": math.log10,
@@ -398,6 +378,8 @@ def _parse_table(points) -> list[tuple[float, float]]:
             pts.append((_num(u), _num(i)))
     else:
         pts = [(float(u), float(i)) for u, i in points]
+    if any(not (math.isfinite(u) and math.isfinite(i)) for u, i in pts):
+        raise ElementError("Точки ВАХ должны быть конечными")
     pts.sort()
     if len(pts) < 2:
         raise ElementError("В таблице ВАХ нужно минимум 2 точки")
@@ -432,9 +414,9 @@ class CustomElement(Element):
     title = "Пользовательский элемент"
     nonlinear = True
     params = (
-        ParamSpec("formula", "ВАХ: формула I(U)", "А", None, kind="str"),
-        ParamSpec("table", "ВАХ: таблица точек U:I", "", None, kind="table"),
-        ParamSpec("label", "Название (для отображения)", "", None, kind="str"),
+        ParamSpec("formula", "ВАХ: формула I(U)", "А", None, kind="str", allow_none=True),
+        ParamSpec("table", "ВАХ: таблица точек U:I", "", None, kind="table", allow_none=True),
+        ParamSpec("label", "Название (для отображения)", "", None, kind="str", allow_none=True),
     )
 
     def __init__(self, name, nodes, model=None, **kw):
@@ -495,7 +477,6 @@ class CustomElement(Element):
         super().set_param(key, value)
         self._rebuild()
 
-    # --- ВАХ ---------------------------------------------------------------
     def _table_i_g(self, U: float) -> tuple[float, float]:
         sign = 1.0
         if self._symmetric and U < 0:
@@ -535,9 +516,8 @@ class CustomElement(Element):
         a, b = self.nodes
         U0 = sys.v(a) - sys.v(b)
         I0, g = self.i_and_g(U0)
-        g_lin = max(g, 1e-12)          # для устойчивости Ньютона на участках с dI/dU ≤ 0
-        sys.conductance(a, b, g_lin)
-        sys.current(a, b, I0 - g_lin * U0)
+        sys.conductance(a, b, g)
+        sys.current(a, b, I0 - g * U0)
 
     def current(self, sol):
         return self.i_and_g(sol.V(self.nodes[0]) - sol.V(self.nodes[1]))[0]
@@ -566,9 +546,6 @@ class CustomElement(Element):
         return d
 
 
-# ---------------------------------------------------------------------------
-# Измерительные приборы
-# ---------------------------------------------------------------------------
 
 def _meter_reading(el, true_value: float, rng: random.Random | None, noise: bool) -> dict:
     """
@@ -577,7 +554,7 @@ def _meter_reading(el, true_value: float, rng: random.Random | None, noise: bool
     """
     limit = next((r for r in el.ranges if abs(true_value) <= r), None)
     if limit is None:
-        return {"reading": None, "error": None, "limit": el.ranges[-1], "overload": True}
+        return {"reading": None, "error": None, "limit": el.ranges[-1], "resolution": None, "overload": True}
     delta = el.accuracy_class * limit / 100.0
     resolution = limit / el.counts
     value = true_value
@@ -585,6 +562,7 @@ def _meter_reading(el, true_value: float, rng: random.Random | None, noise: bool
         value += (rng or random).uniform(-delta, delta)
     value = round(value / resolution) * resolution
     value = round(value, max(0, -math.floor(math.log10(resolution)) + 1))
+    value = max(-limit, min(limit, value))
     return {"reading": value, "error": delta, "limit": limit,
             "resolution": resolution, "overload": False}
 
@@ -629,7 +607,7 @@ class Voltmeter(Element):
     title = "Вольтметр"
     terminals = ("+", "-")
     params = (
-        ParamSpec("R_V", "Внутреннее сопротивление", "Ом", 1.0e6, positive=True),
+        ParamSpec("R_V", "Внутреннее сопротивление", "Ом", 1.0e6, positive=True, allow_inf=True),
         ParamSpec("ranges", "Пределы", "В", (0.2, 2.0, 20.0, 200.0, 1000.0), kind="list"),
     ) + _METER_COMMON
     presets = {
@@ -654,9 +632,6 @@ class Voltmeter(Element):
         return r
 
 
-# ---------------------------------------------------------------------------
-# Реестр шаблонов
-# ---------------------------------------------------------------------------
 
 TEMPLATES: dict[str, type[Element]] = {
     cls.kind: cls for cls in (VoltageSource, Resistor, Lamp, CustomElement, Switch, Ammeter, Voltmeter)
